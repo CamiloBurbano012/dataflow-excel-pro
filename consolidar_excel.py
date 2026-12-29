@@ -154,18 +154,22 @@ def parse_date(value: object) -> Optional[pd.Timestamp]:
     return parsed
 
 
-def load_source_bytes(filename: str, content: bytes) -> pd.DataFrame:
-    """Carga un archivo CSV o Excel desde bytes en memoria."""
+def read_raw_table(filename: str, content: bytes) -> pd.DataFrame:
+    """Lee un archivo CSV o Excel desde bytes sin asumir nombres de columnas."""
     suffix = Path(filename).suffix.lower()
     bio = io.BytesIO(content)
     if suffix == ".csv":
         try:
-            df = pd.read_csv(bio, sep=None, engine="python", dtype=str, encoding="utf-8-sig")
+            return pd.read_csv(bio, sep=None, engine="python", dtype=str, encoding="utf-8-sig")
         except UnicodeDecodeError:
             bio.seek(0)
-            df = pd.read_csv(bio, sep=None, engine="python", dtype=str, encoding="latin-1")
-    else:
-        df = pd.read_excel(bio, dtype=str)
+            return pd.read_csv(bio, sep=None, engine="python", dtype=str, encoding="latin-1")
+    return pd.read_excel(bio, dtype=str)
+
+
+def load_source_bytes(filename: str, content: bytes) -> pd.DataFrame:
+    """Carga un archivo CSV o Excel y lo mapea al esquema de ventas."""
+    df = read_raw_table(filename, content)
 
     rename_map = {}
     for col in df.columns:
@@ -471,6 +475,186 @@ def consolidate_sources(sources: list[tuple[str, bytes]]) -> tuple[bytes, dict]:
         "audit_df": audit_df,
         "by_vendor": by_vendor,
         "by_month": by_month,
+    }
+    return output_buffer.getvalue(), summary
+
+
+def consolidate_universal(sources: list[tuple[str, bytes]]) -> tuple[bytes, dict]:
+    """
+    Modo Limpieza Universal: acepta cualquier CSV o Excel sin columnas fijas.
+    Limpia espacios, elimina filas/columnas vacias, quita duplicados,
+    detecta columnas numericas/fecha y genera un Excel limpio con auditoria.
+    """
+    if not sources:
+        raise ValueError("No se recibieron archivos para procesar.")
+
+    frames: list[pd.DataFrame] = []
+    file_stats: list[dict] = []
+    total_raw_rows = 0
+    empty_rows_removed = 0
+
+    for filename, content in sources:
+        df = read_raw_table(filename, content)
+        raw_count = len(df)
+        total_raw_rows += raw_count
+
+        df.columns = [normalize_text(c) or f"Columna_{i + 1}" for i, c in enumerate(df.columns)]
+        df = df.dropna(how="all").copy()
+        for col in df.columns:
+            df[col] = df[col].map(normalize_text)
+
+        non_empty_mask = df.apply(lambda r: any(val != "" for val in r), axis=1)
+        cleaned_file_df = df[non_empty_mask].copy()
+        dropped_empty = raw_count - len(cleaned_file_df)
+        empty_rows_removed += dropped_empty
+
+        cleaned_file_df["Archivo_Origen"] = filename
+        frames.append(cleaned_file_df)
+        file_stats.append(
+            {
+                "Archivo": filename,
+                "Filas_Originales": raw_count,
+                "Filas_Vacias_Quitadas": dropped_empty,
+                "Filas_Validas": len(cleaned_file_df),
+                "Columnas": len(df.columns),
+            }
+        )
+
+    combined_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    combined_df = combined_df.dropna(axis=1, how="all")
+
+    data_cols = [c for c in combined_df.columns if c != "Archivo_Origen"]
+    audit_records: list[dict] = []
+
+    # Detectar y registrar duplicados exactos sobre las columnas de datos
+    duplicate_mask = combined_df.duplicated(subset=data_cols, keep="first") if data_cols else pd.Series(False, index=combined_df.index)
+    duplicate_count = int(duplicate_mask.sum())
+    for idx, is_dup in duplicate_mask.items():
+        if is_dup:
+            audit_records.append(
+                {
+                    "Archivo_Origen": combined_df.at[idx, "Archivo_Origen"],
+                    "Fila_Aprox": int(idx) + 2,
+                    "Tipo": "DUPLICADA",
+                    "Detalle": "Fila duplicada eliminada automaticamente",
+                }
+            )
+
+    clean_df = combined_df[~duplicate_mask].reset_index(drop=True)
+
+    # Auto-detectar columnas numericas y registrar celdas vacias
+    numeric_cols: list[str] = []
+    for col in data_cols:
+        non_empty = [v for v in clean_df[col] if v != ""]
+        if not non_empty:
+            continue
+        parsed_nums = [parse_amount(v) for v in non_empty]
+        valid_nums = sum(1 for v in parsed_nums if v is not None)
+        if valid_nums / len(non_empty) >= 0.75:
+            clean_df[col] = clean_df[col].map(parse_amount)
+            numeric_cols.append(col)
+        elif any(k in strip_accents(col).lower() for k in ("fecha", "date")):
+            parsed_dates = [parse_date(v) for v in non_empty]
+            if sum(1 for v in parsed_dates if v is not None) / len(non_empty) >= 0.7:
+                clean_df[col] = clean_df[col].map(
+                    lambda v: parse_date(v).date() if parse_date(v) is not None else v
+                )
+
+        missing_count = int((clean_df[col].isna() | (clean_df[col] == "")).sum())
+        if missing_count > 0:
+            audit_records.append(
+                {
+                    "Archivo_Origen": "Todos",
+                    "Fila_Aprox": "-",
+                    "Tipo": "CELDAS_VACIAS",
+                    "Detalle": f"Columna '{col}' tiene {missing_count} celda(s) vacia(s)",
+                }
+            )
+
+    by_file_df = pd.DataFrame(file_stats)
+    audit_df = pd.DataFrame(audit_records, columns=["Archivo_Origen", "Fila_Aprox", "Tipo", "Detalle"])
+
+    output_buffer = io.BytesIO()
+    with pd.ExcelWriter(output_buffer, engine="openpyxl") as writer:
+        clean_df.to_excel(writer, sheet_name="Datos_Limpios", index=False)
+        audit_df.to_excel(writer, sheet_name="Auditoria_Limpieza", index=False)
+
+        wb = writer.book
+        ws_summary = wb.create_sheet(title="Resumen_Ejecutivo", index=0)
+        ws_summary.views.sheetView[0].showGridLines = False
+
+        ws_summary["A1"] = "REPORTE DE LIMPIEZA UNIVERSAL (DATAFLOW EXCEL PRO)"
+        ws_summary["A1"].font = TITLE_FONT
+        ws_summary["A2"] = f"Consolidacion automatica de {len(sources)} archivo(s) CSV/Excel"
+        ws_summary["A2"].font = Font(italic=True, color="555555", size=10)
+
+        kpis = [
+            ("Archivos procesados", len(sources), "#,##0"),
+            ("Filas leidas (crudas)", total_raw_rows, "#,##0"),
+            ("Filas vacias eliminadas", empty_rows_removed, "#,##0"),
+            ("Duplicados eliminados", duplicate_count, "#,##0"),
+            ("Filas limpias finales", len(clean_df), "#,##0"),
+            ("Columnas finales", len(clean_df.columns), "#,##0"),
+        ]
+        ws_summary.cell(row=4, column=1, value="Indicador Clave").fill = HEADER_FILL
+        ws_summary.cell(row=4, column=1).font = HEADER_FONT
+        ws_summary.cell(row=4, column=2, value="Valor").fill = HEADER_FILL
+        ws_summary.cell(row=4, column=2).font = HEADER_FONT
+
+        for offset, (label, val, num_fmt) in enumerate(kpis, start=1):
+            r = 4 + offset
+            c_l = ws_summary.cell(row=r, column=1, value=label)
+            c_v = ws_summary.cell(row=r, column=2, value=val)
+            c_l.fill = KPI_FILL
+            c_v.fill = KPI_FILL
+            c_l.font = BOLD_FONT
+            c_v.font = Font(bold=True, size=11, color="1F4E78")
+            c_v.number_format = num_fmt
+
+        start_row = 13
+        ws_summary.cell(row=start_row - 1, column=1, value="Detalle por Archivo").font = BOLD_FONT
+        headers = ["Archivo", "Filas Originales", "Vacias Quitadas", "Filas Validas", "Columnas"]
+        for c_idx, h in enumerate(headers, start=1):
+            ws_summary.cell(row=start_row, column=c_idx, value=h)
+        style_table_header(ws_summary, start_row, len(headers))
+
+        for i, row in enumerate(by_file_df.itertuples(index=False), start=1):
+            r = start_row + i
+            ws_summary.cell(row=r, column=1, value=row.Archivo)
+            ws_summary.cell(row=r, column=2, value=int(row.Filas_Originales)).number_format = "#,##0"
+            ws_summary.cell(row=r, column=3, value=int(row.Filas_Vacias_Quitadas)).number_format = "#,##0"
+            ws_summary.cell(row=r, column=4, value=int(row.Filas_Validas)).number_format = "#,##0"
+            ws_summary.cell(row=r, column=5, value=int(row.Columnas)).number_format = "#,##0"
+
+        ws_clean = writer.sheets["Datos_Limpios"]
+        style_table_header(ws_clean, 1, ws_clean.max_column)
+        ws_clean.freeze_panes = "A2"
+        ws_clean.auto_filter.ref = ws_clean.dimensions
+        for col_idx, col_name in enumerate(clean_df.columns, start=1):
+            if col_name in numeric_cols:
+                for r in range(2, ws_clean.max_row + 1):
+                    ws_clean.cell(row=r, column=col_idx).number_format = "#,##0.00"
+
+        ws_audit = writer.sheets["Auditoria_Limpieza"]
+        style_table_header(ws_audit, 1, ws_audit.max_column)
+        ws_audit.freeze_panes = "A2"
+        ws_audit.auto_filter.ref = ws_audit.dimensions
+
+        auto_fit_columns(ws_summary)
+        auto_fit_columns(ws_clean)
+        auto_fit_columns(ws_audit)
+
+    summary = {
+        "files_count": len(sources),
+        "raw_rows": total_raw_rows,
+        "clean_rows": len(clean_df),
+        "duplicates": duplicate_count,
+        "empty_removed": empty_rows_removed,
+        "alerts": len(audit_df),
+        "clean_df": clean_df,
+        "audit_df": audit_df,
+        "by_file": by_file_df,
+        "numeric_cols": numeric_cols,
     }
     return output_buffer.getvalue(), summary
 
